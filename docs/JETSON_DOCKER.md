@@ -15,7 +15,15 @@ Two machines are involved:
                                            ./jetson.sh drive models/pilot_1.engine
 ```
 
-Requires JetPack 6 (L4T r36.x) on the Jetson.
+Requires JetPack 7.2 or newer (Jetson Linux / L4T r39.2, Ubuntu 24.04) on
+the Jetson Orin. JetPack 7.0 and 7.1 support Jetson Thor only, and JetPack 6
+(L4T r36) is no longer supported by this image. The image installs the CUDA,
+cuDNN and TensorRT versions that match the host JetPack:
+
+| Host JetPack | L4T | CUDA | TensorRT | Python |
+|---|---|---|---|---|
+| 7.2, 7.2.1 | r39.2.0, r39.2.1 | 13.2 | 10.16 | 3.12 |
+| 7.2.2 | r39.2.2 | 13.2 (TensorRT built for 13.4) | 11.4 | 3.12 |
 
 ---
 
@@ -106,15 +114,21 @@ Optional settings go in front of the command, for example
 `CAR_DIR=~/car2 ./jetson.sh drive`:
 
 - `CAR_DIR` sets the car folder. The default is `~/mycar`.
-- `L4T_TAG` overrides the base image tag. By default it is detected from
-  `/etc/nv_tegra_release`, so for example R36 revision 4.x uses `r36.4.0`.
+- `JETPACK_VERSION` sets the JetPack release the image is built for, such as
+  `7.2.1`. By default it is read from the `nvidia-jetpack` package, or from
+  `/etc/nv_tegra_release` (R39 revision 2.1 is 7.2.1). Set it when building
+  the image on a machine other than the car.
+- `L4T_REPO` overrides the NVIDIA apt repository, such as `r39.2`.
 - `IMAGE` sets the Docker image name.
 
 ## Good to know
 
-- **Rebuild engines on the car.** Engines only work with the TensorRT
-  version and GPU they were built on. After a JetPack or image update,
-  re-run `./jetson.sh engine`.
+- **Rebuild the image and engines after a JetPack upgrade.** Engines only
+  work with the TensorRT version and GPU they were built on, and 7.2.2
+  moves from TensorRT 10 to 11. After a JetPack update, re-run
+  `./jetson.sh build` and then `./jetson.sh engine`.
+- **Power mode.** The Orin Nano may boot in a low-power mode. Check it with
+  `sudo nvpmodel -q`, and use the MAXN / MAXN SUPER mode for best latency.
 - **Model support.** Only image-only `linear` models are supported.
   Behavior, lidar, odometry, IMU and localizer setups stop at startup with
   an error, and training skips the ONNX export for them.

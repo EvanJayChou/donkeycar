@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-stop helper for running Donkeycar in Docker on a Jetson (JetPack 6).
+# One-stop helper for running Donkeycar in Docker on a Jetson Orin
+# (JetPack 7.2+, L4T r39).
 # Run ./jetson.sh with no arguments for usage. See docs/JETSON_DOCKER.md.
 set -euo pipefail
 
@@ -20,24 +21,34 @@ Usage: ./jetson.sh <command> [args]
   shell            Open a bash shell in the container (car folder mounted)
 
 Settings (optional environment variables):
-  CAR_DIR=$CAR_DIR   IMAGE=$IMAGE   L4T_TAG=<auto>   DOCKER=$DOCKER
+  CAR_DIR=$CAR_DIR   IMAGE=$IMAGE   JETPACK_VERSION=<auto>   DOCKER=$DOCKER
 EOF
 }
 
-# Map the host's L4T release (e.g. "R36 (release), REVISION: 4.3") to the
-# matching NGC l4t-jetpack tag (r36.4.0).
-detect_l4t_tag() {
-  if [[ -n "${L4T_TAG:-}" ]]; then echo "$L4T_TAG"; return; fi
-  local release=/etc/nv_tegra_release
+# The image's CUDA/TensorRT must match the host JetPack, so detect it:
+# first from the nvidia-jetpack package ("7.2.1-b49" -> 7.2.1), then from
+# /etc/nv_tegra_release ("R39 (release), REVISION: 2.1" -> 7.2.1).
+# Override with JETPACK_VERSION=7.2.x when building on another machine.
+detect_jetpack() {
+  if [[ -n "${JETPACK_VERSION:-}" ]]; then echo "$JETPACK_VERSION"; return; fi
+  local version
+  version=$(dpkg-query -W -f='${Version}' nvidia-jetpack 2>/dev/null || true)
+  if [[ -n $version ]]; then echo "${version%%-*}"; return; fi
+  local release=/etc/nv_tegra_release major rev
   if [[ -r $release ]]; then
-    local major minor
     major=$(sed -n 's/^# R\([0-9]*\) .*/\1/p' "$release")
-    minor=$(sed -n 's/.*REVISION: \([0-9]*\)\..*/\1/p' "$release")
-    if [[ -n $major && -n $minor ]]; then
-      echo "r${major}.${minor}.0"; return
+    rev=$(sed -n 's/.*REVISION: \([0-9.]*\),.*/\1/p' "$release")
+    if [[ $major == 39 && -n $rev ]]; then
+      rev=${rev%.0}
+      echo "7.$rev"; return
+    fi
+    if [[ -n $major && $major != 39 ]]; then
+      echo "This image targets JetPack 7.2+ (L4T r39); host is L4T R$major." >&2
+      echo "Upgrade JetPack, or set JETPACK_VERSION to override." >&2
+      exit 1
     fi
   fi
-  echo "r36.4.0"
+  echo "7.2.1"
 }
 
 # Run a command in the container with GPU, camera, I2C/serial and the car
@@ -83,10 +94,14 @@ cmd="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$cmd" in
   build)
-    tag=$(detect_l4t_tag)
-    echo "Building $IMAGE on nvcr.io/nvidia/l4t-jetpack:$tag"
+    jetpack=$(detect_jetpack)
+    # JetPack 7.X.Y packages live in the r39.X repo (7.2.x -> r39.2).
+    minor=$(echo "$jetpack" | cut -d. -f2)
+    repo="${L4T_REPO:-r39.$minor}"
+    echo "Building $IMAGE for JetPack $jetpack (apt repo $repo)"
     "$DOCKER" build -f "$REPO_DIR/Dockerfile.jetson" \
-      --build-arg "L4T_TAG=$tag" -t "$IMAGE" "$REPO_DIR"
+      --build-arg "JETPACK_VERSION=$jetpack" --build-arg "L4T_REPO=$repo" \
+      -t "$IMAGE" "$REPO_DIR"
     ;;
   setup)
     if [[ -f "$CAR_DIR/manage.py" ]]; then
