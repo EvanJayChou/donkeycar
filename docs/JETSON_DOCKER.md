@@ -172,8 +172,8 @@ Optional settings go in front of the command, for example
 ## Verification order (first time on a new Jetson)
 
 1. `./jetson.sh pull` (or `./jetson.sh build`) finishes. Every image build,
-   including the GitHub one, includes an import check for TensorRT, pycuda
-   and trtexec.
+   including the GitHub one, includes an import check for TensorRT,
+   cuda-python and trtexec.
 2. `./jetson.sh check` prints the TensorRT version and the GPU name.
 3. `./jetson.sh drive` with a USB camera, no model, in user mode.
 4. Export ONNX on the training machine and confirm the reported max

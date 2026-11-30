@@ -134,8 +134,9 @@ case "$cmd" in
     fi
     ;;
   check)
-    run_container "python3 -c 'import tensorrt, pycuda.autoinit, pycuda.driver as d; \
-print(\"TensorRT\", tensorrt.__version__); print(\"GPU\", d.Device(0).name())' \
+    run_container "python3 -c 'import tensorrt; from cuda.bindings import runtime as rt; \
+err, props = rt.cudaGetDeviceProperties(0); assert int(err) == 0, err; \
+print(\"TensorRT\", tensorrt.__version__); print(\"GPU\", props.name.decode())' \
       && trtexec --version 2>&1 | head -n 1"
     ;;
   engine)

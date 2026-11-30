@@ -32,22 +32,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       > /etc/apt/sources.list.d/nvidia-jetson.list && \
     rm -rf /var/lib/apt/lists/*
 
-# The r39.2 repo carries several TensorRT/CUDA builds side by side, so pin
-# everything to the versions the JetPack metapackages for this release use
-# instead of letting apt pick the newest one.
+# The r39.2 repo carries several TensorRT builds side by side (10.16 for
+# JetPack 7.2/7.2.1, 11.4 for 7.2.2). Read the TensorRT version this JetPack
+# release uses from its nvidia-tensorrt metapackage, then install only the
+# TensorRT runtime, Python bindings and trtexec at exactly that version.
+# The JetPack metapackages themselves are not installed: they pin exact
+# versions of dependencies that are no longer apt's newest candidate, which
+# apt-get cannot resolve (exit code 100).
 RUN apt-get update && \
     JP=$(apt-cache madison nvidia-tensorrt | awk '{print $3}' \
          | grep "^${JETPACK_VERSION}-b" | sort -V | tail -n 1) && \
-    test -n "$JP" || { echo "No JetPack ${JETPACK_VERSION} packages in ${L4T_REPO}" >&2; exit 1; } && \
+    { test -n "$JP" || { echo "No JetPack ${JETPACK_VERSION} packages in ${L4T_REPO}" >&2; exit 1; }; } && \
     TRT=$(apt-cache show "nvidia-tensorrt=$JP" \
           | sed -n 's/^Depends:.*tensorrt-libs (= \([^)]*\)).*/\1/p') && \
-    CUDA_PKG=$(apt-cache show "nvidia-cuda=$JP" \
-          | sed -n 's/^Depends:.*cuda-cudart-dev-\([0-9]*-[0-9]*\) .*/\1/p') && \
-    echo "JetPack $JP: TensorRT $TRT, CUDA $CUDA_PKG" && \
+    { test -n "$TRT" || { echo "Could not read TensorRT version for $JP" >&2; exit 1; }; } && \
+    echo "JetPack $JP: TensorRT $TRT" && \
     apt-get install -y --no-install-recommends \
-      "nvidia-cuda=$JP" "nvidia-cudnn=$JP" "nvidia-tensorrt=$JP" \
-      "python3-libnvinfer=$TRT" "libnvinfer-bin=$TRT" \
-      "cuda-nvcc-$CUDA_PKG" \
+      "python3-libnvinfer=$TRT" "libnvinfer-bin=$TRT" cuda-cudart-13-2 \
       python3 python3-venv python3-dev build-essential git pkg-config \
       python3-opencv python3-numpy \
       libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 \
@@ -57,24 +58,20 @@ RUN apt-get update && \
 # Ubuntu 24.04 marks the system Python as externally managed (PEP 668), so
 # use a venv. --system-site-packages keeps the apt TensorRT bindings and
 # OpenCV visible; numpy stays <2 because the apt OpenCV is built against 1.x.
-# pycuda >= 2026.1 builds against CUDA 13 (cuCtxCreate signature change);
-# libcuda comes from the host at run time, so link against the stub here.
+# CUDA calls go through NVIDIA's cuda-python (cuda-bindings), which ships
+# prebuilt aarch64 wheels, so nothing is compiled against CUDA here.
 RUN python3 -m venv --system-site-packages "$VIRTUAL_ENV" && \
     pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    LDFLAGS="-L/usr/local/cuda/lib64/stubs" \
-      pip install --no-cache-dir "numpy<2" "pycuda>=2026.1"
+    pip install --no-cache-dir "numpy<2" "cuda-bindings~=13.2.0"
 
 COPY . /root/donkeycar
 RUN pip install --no-cache-dir "numpy<2" -e ".[jetson]"
 
-# Fail during image construction if TensorRT or trtexec is missing. There is
-# no GPU or host libcuda during docker build, so pycuda is only imported
-# against the stub driver; ./jetson.sh check does the real GPU test.
-RUN mkdir /tmp/cudastub && \
-    ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cudastub/libcuda.so.1 && \
-    LD_LIBRARY_PATH=/tmp/cudastub:$LD_LIBRARY_PATH python3 -c \
-      "import donkeycar, tensorrt, pycuda.driver; print('TensorRT', tensorrt.__version__)" && \
-    rm -rf /tmp/cudastub && command -v trtexec
+# Fail during image construction if TensorRT, cuda-python or trtexec is
+# missing. There is no GPU or host libcuda during docker build, so TensorRT
+# is only located, not loaded; ./jetson.sh check does the real GPU test.
+RUN python3 -c "import importlib.util as u, donkeycar; from cuda.bindings import runtime; assert u.find_spec('tensorrt'), 'tensorrt Python bindings missing'" \
+    && command -v trtexec
 
 ENTRYPOINT ["/bin/bash"]
 CMD ["-lc", "cd /root/mycar 2>/dev/null || cd /root/donkeycar; exec bash"]

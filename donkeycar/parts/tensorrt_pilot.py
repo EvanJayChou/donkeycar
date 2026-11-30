@@ -1,7 +1,9 @@
 """TensorRT serialized-engine pilot for Jetson inference.
 
 The module intentionally imports TensorRT/CUDA lazily so the PC training and
-test paths remain usable without either vendor runtime.
+test paths remain usable without either vendor runtime. CUDA memory and
+streams are managed through NVIDIA's cuda-python (``cuda.bindings.runtime``),
+which ships prebuilt wheels and needs no compilation against CUDA.
 """
 import logging
 import time
@@ -12,6 +14,17 @@ import numpy as np
 from donkeycar.utils import normalize_image
 
 logger = logging.getLogger(__name__)
+
+
+def _cuda_check(result):
+    """Unpack a cuda-python ``(error, *values)`` tuple, raising on error."""
+    err, *values = result
+    if int(err) != 0:  # cudaSuccess
+        raise RuntimeError(
+            f"CUDA call failed: {getattr(err, 'name', err)} ({int(err)})")
+    if not values:
+        return None
+    return values[0] if len(values) == 1 else values
 
 
 class TensorRTPilot:
@@ -26,6 +39,8 @@ class TensorRTPilot:
         self._latencies = []
         self._frame_count = 0
         self._backend = None
+        self._device_buffers = []
+        self._stream = None
         self._load()
 
     @staticmethod
@@ -48,21 +63,21 @@ class TensorRTPilot:
         if not Path(self.engine_path).is_file():
             raise FileNotFoundError(f"TensorRT engine not found: {self.engine_path}")
         try:
-            self._load_pycuda()
+            self._load_tensorrt()
             self._backend = "tensorrt"
             return
         except ImportError as exc:
             logger.warning("TensorRT Python/CUDA bindings unavailable: %s", exc)
         except Exception:
-            logger.exception("Could not load TensorRT engine with pycuda")
+            logger.exception("Could not load TensorRT engine")
 
         try:
             import onnxruntime as ort
         except ImportError as exc:
             raise ImportError(
-                "TensorRT bindings could not load the engine and onnxruntime "
-                "is not installed; install pycuda/tensorrt or onnxruntime-gpu"
-            ) from exc
+                "TensorRT could not load the engine and onnxruntime is not "
+                "installed; install tensorrt and cuda-bindings, or "
+                "onnxruntime-gpu") from exc
         providers = ["TensorrtExecutionProvider", "CUDAExecutionProvider"]
         available = ort.get_available_providers()
         providers = [p for p in providers if p in available]
@@ -81,98 +96,71 @@ class TensorRTPilot:
         self._input_name = self._ort.get_inputs()[0].name
         self._backend = "onnxruntime"
 
-    def _load_pycuda(self):
+    def _load_tensorrt(self):
+        """Load the engine with the TensorRT 10+ name-based tensor API."""
         import tensorrt as trt
-        import pycuda.driver as cuda
-        import pycuda.autoinit  # noqa: F401 - creates the CUDA context
+        from cuda.bindings import runtime as cudart
 
         self._trt = trt
-        self._cuda = cuda
+        self._cudart = cudart
         self._logger = trt.Logger(trt.Logger.WARNING)
+        self._runtime = trt.Runtime(self._logger)
         with open(self.engine_path, "rb") as engine_file:
-            runtime = trt.Runtime(self._logger)
-            self._engine = runtime.deserialize_cuda_engine(engine_file.read())
+            self._engine = self._runtime.deserialize_cuda_engine(engine_file.read())
         if self._engine is None:
             raise RuntimeError("TensorRT failed to deserialize the engine")
         self._context = self._engine.create_execution_context()
-        if hasattr(self._engine, "num_io_tensors"):
-            self._load_pycuda_tensor_api(trt, cuda)
-            return
-        self._bindings = []
-        self._host_outputs = []
-        self._device_outputs = []
-        self._input_index = None
-        for index in range(self._engine.num_bindings):
-            shape = tuple(self._engine.get_binding_shape(index))
-            if any(dim < 0 for dim in shape):
-                shape = (1, *self.input_shape)
-                self._context.set_binding_shape(index, shape)
-            dtype = trt.nptype(self._engine.get_binding_dtype(index))
-            size = int(np.prod(shape))
-            device = cuda.mem_alloc(size * np.dtype(dtype).itemsize)
-            self._bindings.append(int(device))
-            if self._engine.binding_is_input(index):
-                self._input_index = index
-                self._input_shape = shape
-                self._input_dtype = dtype
-                self._input_device = device
-            else:
-                host = cuda.pagelocked_empty(size, dtype)
-                self._host_outputs.append((host, shape))
-                self._device_outputs.append(device)
-        if self._input_index is None or len(self._host_outputs) < 2:
-            raise RuntimeError("Expected one input and two TensorRT outputs")
-        self._stream = cuda.Stream()
+        self._stream = _cuda_check(cudart.cudaStreamCreate())
 
-    def _load_pycuda_tensor_api(self, trt, cuda):
-        """Allocate buffers using the TensorRT 10 name-based API."""
-        self._tensor_names = [self._engine.get_tensor_name(i)
-                              for i in range(self._engine.num_io_tensors)]
-        self._tensor_outputs = []
-        self._tensor_input = None
-        self._stream = cuda.Stream()
+        names = [self._engine.get_tensor_name(i)
+                 for i in range(self._engine.num_io_tensors)]
         is_input = {name: self._engine.get_tensor_mode(name) ==
-                    trt.TensorIOMode.INPUT for name in self._tensor_names}
+                    trt.TensorIOMode.INPUT for name in names}
         # Resolve dynamic input dims first so the context can infer the
         # concrete output shapes before buffers are allocated.
-        for name in self._tensor_names:
+        for name in names:
             shape = tuple(self._engine.get_tensor_shape(name))
             if is_input[name] and any(dim < 0 for dim in shape):
                 self._context.set_input_shape(name, (1, *self.input_shape))
-        for name in self._tensor_names:
+
+        self._input = None
+        self._outputs = []
+        for name in names:
             shape = tuple(self._context.get_tensor_shape(name))
             if any(dim < 0 for dim in shape):
                 raise RuntimeError(
                     f"TensorRT tensor {name} has unresolved shape {shape}")
-            dtype = trt.nptype(self._engine.get_tensor_dtype(name))
-            size = int(np.prod(shape))
-            device = cuda.mem_alloc(size * np.dtype(dtype).itemsize)
+            dtype = np.dtype(trt.nptype(self._engine.get_tensor_dtype(name)))
+            nbytes = int(np.prod(shape)) * dtype.itemsize
+            device = _cuda_check(cudart.cudaMalloc(nbytes))
+            self._device_buffers.append(device)
             self._context.set_tensor_address(name, int(device))
             if is_input[name]:
-                self._tensor_input = (name, device, shape, dtype)
+                self._input = (device, shape, dtype, nbytes)
             else:
-                host = cuda.pagelocked_empty(size, dtype)
-                self._tensor_outputs.append((device, host, shape))
-        if self._tensor_input is None or len(self._tensor_outputs) < 2:
+                self._outputs.append(
+                    (device, np.empty(shape, dtype=dtype), nbytes))
+        if self._input is None or len(self._outputs) < 2:
             raise RuntimeError("Expected one input and two TensorRT outputs")
 
     def _infer_trt(self, image):
-        if hasattr(self._engine, "num_io_tensors"):
-            name, input_device, _, _ = self._tensor_input
-            self._cuda.memcpy_htod_async(input_device, image, self._stream)
-            self._context.execute_async_v3(self._stream.handle)
-            for device, host, _ in self._tensor_outputs:
-                self._cuda.memcpy_dtoh_async(host, device, self._stream)
-            self._stream.synchronize()
-            return [np.array(host).reshape(shape).copy()
-                    for _, host, shape in self._tensor_outputs]
-        self._cuda.memcpy_htod_async(self._input_device, image, self._stream)
-        self._context.execute_async_v2(self._bindings, self._stream.handle)
-        for (host, shape), device in zip(self._host_outputs, self._device_outputs):
-            self._cuda.memcpy_dtoh_async(host, device, self._stream)
-        self._stream.synchronize()
-        return [np.array(host).reshape(shape).copy()
-                for host, _ in self._host_outputs]
+        cudart = self._cudart
+        device, shape, dtype, nbytes = self._input
+        host = np.ascontiguousarray(image.reshape(shape), dtype=dtype)
+        if host.nbytes != nbytes:
+            raise ValueError(
+                f"Input has {host.nbytes} bytes, engine expects {nbytes}")
+        _cuda_check(cudart.cudaMemcpyAsync(
+            device, host.ctypes.data, nbytes,
+            cudart.cudaMemcpyKind.cudaMemcpyHostToDevice, self._stream))
+        if not self._context.execute_async_v3(int(self._stream)):
+            raise RuntimeError("TensorRT inference failed")
+        for out_device, out_host, out_bytes in self._outputs:
+            _cuda_check(cudart.cudaMemcpyAsync(
+                out_host.ctypes.data, out_device, out_bytes,
+                cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost, self._stream))
+        _cuda_check(cudart.cudaStreamSynchronize(self._stream))
+        return [out_host.copy() for _, out_host, _ in self._outputs]
 
     def run(self, img_array):
         image = self.preprocess(img_array, self.input_shape, self.normalize)
@@ -194,6 +182,13 @@ class TensorRTPilot:
     def shutdown(self):
         self._latencies.clear()
         self._context = None
+        if self._backend == "tensorrt":
+            for device in self._device_buffers:
+                self._cudart.cudaFree(device)
+            if self._stream is not None:
+                self._cudart.cudaStreamDestroy(self._stream)
+        self._device_buffers = []
+        self._stream = None
 
     def load(self, model_path):
         """Compatibility with the normal Donkeycar pilot loading hook."""

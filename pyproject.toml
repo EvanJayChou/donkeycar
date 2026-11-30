@@ -109,7 +109,7 @@ jetson = [
     "adafruit-circuitpython-ssd1306",
     "Jetson.GPIO",
     "smbus2",
-    "pycuda>=2026.1",
+    "cuda-bindings~=13.2.0",
     "flask",
     "eventlet",
     "python-socketio",
