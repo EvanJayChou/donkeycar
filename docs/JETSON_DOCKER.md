@@ -32,7 +32,7 @@ cuDNN and TensorRT versions that match the host JetPack:
 ```bash
 git clone git@github.com:EvanJayChou/donkeycar.git
 cd donkeycar
-./jetson.sh build      # builds the Docker image (takes a while the first time)
+./jetson.sh pull       # downloads the prebuilt image for your JetPack
 ./jetson.sh setup      # creates your car folder at ~/mycar
 ./jetson.sh check      # confirms the GPU and TensorRT work
 ```
@@ -43,6 +43,29 @@ first, because it is the simplest to get working in Docker.
 
 > If `docker` says *permission denied*, run `sudo usermod -aG docker $USER`
 > once, then log out and back in.
+
+### Prebuilt images
+
+GitHub Actions builds the image on every push and publishes it to the
+GitHub Container Registry, one tag per JetPack release. `./jetson.sh pull`
+picks the right one, or pull it yourself:
+
+```bash
+docker pull ghcr.io/evanjaychou/donkeycar-jetson:jp7.2.1
+```
+
+| Tag | Contents |
+|---|---|
+| `jp7.2`, `jp7.2.1`, `jp7.2.2` | Latest build of the default branch for that JetPack |
+| `jp7.2.1-<branch>` | Latest build of another branch, e.g. `jp7.2.1-jetson-upstream-sync` |
+| `jp7.2.1-<commit>` | One fixed build per commit, e.g. `jp7.2.1-76e488a` |
+
+Use the tag that matches your Jetson's JetPack (`cat /etc/nv_tegra_release`:
+R39 revision 2.1 is 7.2.1). To try a branch build:
+`TAG=jp7.2.1-jetson-upstream-sync ./jetson.sh pull`.
+
+To build the image on the Jetson instead (for local changes to the code or
+Dockerfile), run `./jetson.sh build`. It takes a while.
 
 ## 2. Jetson: drive and collect data
 
@@ -103,7 +126,8 @@ the TensorRT pilot.
 
 | Command | What it does |
 |---|---|
-| `./jetson.sh build` | Build the image. Re-run after `git pull`. |
+| `./jetson.sh pull` | Download the prebuilt image for this JetPack. Re-run to update. |
+| `./jetson.sh build` | Build the image locally instead. Re-run after `git pull`. |
 | `./jetson.sh setup` | Create `~/mycar` (first time only). |
 | `./jetson.sh check` | Print the TensorRT version and GPU name. |
 | `./jetson.sh engine FILE.onnx` | Build `FILE.engine` next to it. |
@@ -123,10 +147,10 @@ Optional settings go in front of the command, for example
 
 ## Good to know
 
-- **Rebuild the image and engines after a JetPack upgrade.** Engines only
-  work with the TensorRT version and GPU they were built on, and 7.2.2
+- **Update the image and rebuild engines after a JetPack upgrade.** Engines
+  only work with the TensorRT version and GPU they were built on, and 7.2.2
   moves from TensorRT 10 to 11. After a JetPack update, re-run
-  `./jetson.sh build` and then `./jetson.sh engine`.
+  `./jetson.sh pull` (or `build`) and then `./jetson.sh engine`.
 - **Power mode.** The Orin Nano may boot in a low-power mode. Check it with
   `sudo nvpmodel -q`, and use the MAXN / MAXN SUPER mode for best latency.
 - **Model support.** Only image-only `linear` models are supported.
@@ -147,8 +171,9 @@ Optional settings go in front of the command, for example
 
 ## Verification order (first time on a new Jetson)
 
-1. `./jetson.sh build` finishes. The image build includes an import check
-   for TensorRT, pycuda and trtexec.
+1. `./jetson.sh pull` (or `./jetson.sh build`) finishes. Every image build,
+   including the GitHub one, includes an import check for TensorRT, pycuda
+   and trtexec.
 2. `./jetson.sh check` prints the TensorRT version and the GPU name.
 3. `./jetson.sh drive` with a USB camera, no model, in user mode.
 4. Export ONNX on the training machine and confirm the reported max

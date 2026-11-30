@@ -1,0 +1,105 @@
+name: Jetson Docker image
+
+# Builds Dockerfile.jetson for each supported JetPack release and publishes it
+# to GitHub Container Registry, so a Jetson can run:
+#   docker pull ghcr.io/<owner>/donkeycar-jetson:jp7.2.1
+# (or ./jetson.sh pull, which picks the tag matching the host's JetPack).
+#
+# Tags per JetPack release (example for 7.2.1):
+#   jp7.2.1           latest build from the default branch
+#   jp7.2.1-<branch>  latest build from another branch
+#   jp7.2.1-<sha>     immutable, one per commit
+#   jp7.2.1-<git tag> on release tags (e.g. jp7.2.1-5.4.0)
+# Pull requests only build the image, they never push.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['*']
+    paths:
+      - 'Dockerfile.jetson'
+      - '.dockerignore'
+      - 'pyproject.toml'
+      - 'donkeycar/**'
+      - 'scripts/**'
+      - '.github/workflows/jetson-image.yml'
+  pull_request:
+    paths:
+      - 'Dockerfile.jetson'
+      - 'pyproject.toml'
+      - '.github/workflows/jetson-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: jetson-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: JetPack ${{ matrix.jetpack }}
+    # Native arm64 runner: the image installs aarch64 JetPack packages and
+    # compiles pycuda, which is very slow under QEMU emulation.
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - jetpack: '7.2'
+            l4t_repo: r39.2
+          - jetpack: '7.2.1'
+            l4t_repo: r39.2
+          - jetpack: '7.2.2'
+            l4t_repo: r39.2
+    steps:
+      - uses: actions/checkout@v4
+
+      # GHCR image names must be lowercase; the owner may not be.
+      - name: Image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/donkeycar-jetson" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: |
+            latest=false
+            prefix=jp${{ matrix.jetpack }}-,onlatest=true
+          tags: |
+            type=raw,value=jp${{ matrix.jetpack }},prefix=,enable={{is_default_branch}}
+            type=ref,event=branch,enable=${{ github.ref_name != github.event.repository.default_branch }}
+            type=ref,event=tag
+            type=sha,prefix=jp${{ matrix.jetpack }}-
+          labels: |
+            org.opencontainers.image.title=donkeycar-jetson
+            org.opencontainers.image.description=Donkeycar with TensorRT for Jetson Orin on JetPack ${{ matrix.jetpack }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.jetson
+          platforms: linux/arm64
+          build-args: |
+            JETPACK_VERSION=${{ matrix.jetpack }}
+            L4T_REPO=${{ matrix.l4t_repo }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=jetson-jp${{ matrix.jetpack }}
+          cache-to: type=gha,mode=max,scope=jetson-jp${{ matrix.jetpack }}

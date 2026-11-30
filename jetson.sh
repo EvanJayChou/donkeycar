@@ -13,8 +13,9 @@ usage() {
   cat <<EOF
 Usage: ./jetson.sh <command> [args]
 
-  build            Build the Docker image (do this once, and after git pull)
-  setup            Create the car folder at $CAR_DIR (first time only)
+  pull             Download the prebuilt image for this JetPack (fastest)
+  build            Build the image locally instead of pulling it
+  setup           Create the car folder at $CAR_DIR (first time only)
   check            Verify CUDA / TensorRT work inside the container
   engine FILE.onnx Turn an ONNX model from training into a TensorRT .engine
   drive [FILE]     Drive; with FILE.engine the TensorRT autopilot is used
@@ -22,7 +23,19 @@ Usage: ./jetson.sh <command> [args]
 
 Settings (optional environment variables):
   CAR_DIR=$CAR_DIR   IMAGE=$IMAGE   JETPACK_VERSION=<auto>   DOCKER=$DOCKER
+  REGISTRY_IMAGE=<auto, ghcr.io/OWNER/donkeycar-jetson>   TAG=<auto, jpX.Y.Z>
 EOF
+}
+
+# Prebuilt images are published by .github/workflows/jetson-image.yml to
+# ghcr.io/<owner>/donkeycar-jetson, where <owner> is the GitHub account this
+# checkout was cloned from (so forks and upstream each use their own images).
+registry_image() {
+  if [[ -n "${REGISTRY_IMAGE:-}" ]]; then echo "$REGISTRY_IMAGE"; return; fi
+  local url owner
+  url=$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)
+  owner=$(echo "$url" | sed -n 's#.*github\.com[:/]\([^/]*\)/.*#\1#p')
+  echo "ghcr.io/$(echo "${owner:-evanjaychou}" | tr '[:upper:]' '[:lower:]')/donkeycar-jetson"
 }
 
 # The image's CUDA/TensorRT must match the host JetPack, so detect it:
@@ -93,6 +106,15 @@ car_relative() {
 cmd="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$cmd" in
+  pull)
+    jetpack=$(detect_jetpack)
+    remote="$(registry_image):${TAG:-jp$jetpack}"
+    echo "Pulling $remote (JetPack $jetpack)"
+    "$DOCKER" pull "$remote"
+    # Tag it under the local name so setup/check/drive use it unchanged.
+    "$DOCKER" tag "$remote" "$IMAGE"
+    echo "Ready. Next: ./jetson.sh setup (first time) or ./jetson.sh drive"
+    ;;
   build)
     jetpack=$(detect_jetpack)
     # JetPack 7.X.Y packages live in the r39.X repo (7.2.x -> r39.2).
