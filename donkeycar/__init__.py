@@ -13,10 +13,7 @@ f = Figlet(font='speed')
 print(f.renderText('Donkey Car'))
 print(f'using donkey v{__version__} ...')
 
-# DONKEY_ALLOW_UNSUPPORTED_PYTHON=1 is set by the Jetson inference image,
-# whose JetPack 6 system Python is 3.10.
-if (sys.version_info.major < 3 or sys.version_info.minor < 12) and \
-        os.environ.get('DONKEY_ALLOW_UNSUPPORTED_PYTHON') != '1':
+if sys.version_info.major < 3 or sys.version_info.minor < 12:
     msg = (f'Donkey requires Python 3.12+ (PC/Mac) and 3.13+ (Raspberry Pi). '
            f'You are using {sys.version}')
     raise ValueError(msg)

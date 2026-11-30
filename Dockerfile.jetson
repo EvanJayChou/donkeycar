@@ -1,43 +1,80 @@
-# JetPack 6 / L4T r36 base. ./jetson.sh build picks the tag matching the
-# host's /etc/nv_tegra_release; override with L4T_TAG=r36.x.0 if needed.
-ARG L4T_TAG=r36.4.0
-FROM nvcr.io/nvidia/l4t-jetpack:${L4T_TAG}
+# Donkeycar inference image for Jetson Orin (Orin Nano / NX / AGX) on
+# JetPack 7.2.x (Jetson Linux / L4T r39.2, Ubuntu 24.04, Python 3.12).
+#
+# NVIDIA does not publish an nvcr.io/nvidia/l4t-jetpack image for r39, so this
+# image starts from Ubuntu 24.04 and installs CUDA / cuDNN / TensorRT from
+# NVIDIA's Jetson apt repository, which is how the official l4t-jetpack images
+# were built. ./jetson.sh build detects the host's JetPack release and passes
+# it in; the container's TensorRT must match the host because engines and the
+# CUDA user-mode driver mounted by the NVIDIA container runtime are tied to it:
+#   JetPack 7.2 / 7.2.1 -> TensorRT 10.16 (CUDA 13.2)
+#   JetPack 7.2.2       -> TensorRT 11.4  (CUDA 13.4 build)
+FROM ubuntu:24.04
 
-# trtexec ships in /usr/src/tensorrt/bin, which is not on PATH by default.
+ARG L4T_REPO=r39.2
+ARG JETPACK_VERSION=7.2.1
+
 ENV DEBIAN_FRONTEND=noninteractive \
-    DONKEY_ALLOW_UNSUPPORTED_PYTHON=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     CUDA_HOME=/usr/local/cuda \
-    PATH=/usr/local/cuda/bin:/usr/src/tensorrt/bin:${PATH} \
-    LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}
+    VIRTUAL_ENV=/opt/donkey \
+    PATH=/opt/donkey/bin:/usr/local/cuda/bin:/usr/src/tensorrt/bin:${PATH} \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=all
 WORKDIR /root/donkeycar
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3-pip python3-venv python3-dev build-essential git pkg-config \
-    libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 \
-    i2c-tools v4l-utils libv4l-dev libjpeg-dev libpng-dev \
-    python3-opencv && \
+      ca-certificates curl gnupg && \
+    curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc \
+      | gpg --dearmor -o /usr/share/keyrings/nvidia-jetson.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/nvidia-jetson.gpg] https://repo.download.nvidia.com/jetson/common ${L4T_REPO} main" \
+      > /etc/apt/sources.list.d/nvidia-jetson.list && \
     rm -rf /var/lib/apt/lists/*
 
-# Build pycuda from source against the JetPack CUDA in /usr/local/cuda; the
-# Ubuntu python3-pycuda package targets desktop CUDA, not L4T.
-RUN python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    python3 -m pip install --no-cache-dir "numpy<2" pycuda
+# The r39.2 repo carries several TensorRT/CUDA builds side by side, so pin
+# everything to the versions the JetPack metapackages for this release use
+# instead of letting apt pick the newest one.
+RUN apt-get update && \
+    JP=$(apt-cache madison nvidia-tensorrt | awk '{print $3}' \
+         | grep "^${JETPACK_VERSION}-b" | sort -V | tail -n 1) && \
+    test -n "$JP" || { echo "No JetPack ${JETPACK_VERSION} packages in ${L4T_REPO}" >&2; exit 1; } && \
+    TRT=$(apt-cache show "nvidia-tensorrt=$JP" \
+          | sed -n 's/^Depends:.*tensorrt-libs (= \([^)]*\)).*/\1/p') && \
+    CUDA_PKG=$(apt-cache show "nvidia-cuda=$JP" \
+          | sed -n 's/^Depends:.*cuda-cudart-dev-\([0-9]*-[0-9]*\) .*/\1/p') && \
+    echo "JetPack $JP: TensorRT $TRT, CUDA $CUDA_PKG" && \
+    apt-get install -y --no-install-recommends \
+      "nvidia-cuda=$JP" "nvidia-cudnn=$JP" "nvidia-tensorrt=$JP" \
+      "python3-libnvinfer=$TRT" "libnvinfer-bin=$TRT" \
+      "cuda-nvcc-$CUDA_PKG" \
+      python3 python3-venv python3-dev build-essential git pkg-config \
+      python3-opencv python3-numpy \
+      libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 \
+      i2c-tools v4l-utils libv4l-dev libjpeg-dev libpng-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+# Ubuntu 24.04 marks the system Python as externally managed (PEP 668), so
+# use a venv. --system-site-packages keeps the apt TensorRT bindings and
+# OpenCV visible; numpy stays <2 because the apt OpenCV is built against 1.x.
+# pycuda >= 2026.1 builds against CUDA 13 (cuCtxCreate signature change);
+# libcuda comes from the host at run time, so link against the stub here.
+RUN python3 -m venv --system-site-packages "$VIRTUAL_ENV" && \
+    pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    LDFLAGS="-L/usr/local/cuda/lib64/stubs" \
+      pip install --no-cache-dir "numpy<2" "pycuda>=2026.1"
 
 COPY . /root/donkeycar
-# pyproject.toml intentionally keeps the PC Python support range (3.12+). The
-# explicit override is only for this Jetson image, whose system Python is 3.10.
-RUN python3 -m pip install --no-cache-dir \
-      numpy\<2 pillow docopt-ng tornado requests PrettyTable paho-mqtt \
-      simple-pid progress pyfiglet psutil pynmea2 pyserial utm pandas pyyaml \
-      flask eventlet python-socketio smbus2 Jetson.GPIO && \
-    python3 -m pip install --no-cache-dir \
-      --no-deps --ignore-requires-python -e .
+RUN pip install --no-cache-dir "numpy<2" -e ".[jetson]"
 
-# Fail during image construction if the vendor image does not expose the
-# expected runtime. TensorRT/CUDA availability remains a Jetson verification.
-RUN python3 -c "import donkeycar; import tensorrt; import pycuda.driver; print('TensorRT', tensorrt.__version__)" \
-    && command -v trtexec
+# Fail during image construction if TensorRT or trtexec is missing. There is
+# no GPU or host libcuda during docker build, so pycuda is only imported
+# against the stub driver; ./jetson.sh check does the real GPU test.
+RUN mkdir /tmp/cudastub && \
+    ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cudastub/libcuda.so.1 && \
+    LD_LIBRARY_PATH=/tmp/cudastub:$LD_LIBRARY_PATH python3 -c \
+      "import donkeycar, tensorrt, pycuda.driver; print('TensorRT', tensorrt.__version__)" && \
+    rm -rf /tmp/cudastub && command -v trtexec
 
 ENTRYPOINT ["/bin/bash"]
 CMD ["-lc", "cd /root/mycar 2>/dev/null || cd /root/donkeycar; exec bash"]

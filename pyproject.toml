@@ -99,6 +99,21 @@ dev = [
     "mypy",
     "black",
 ]
+# Jetson Orin on JetPack 7.x (Ubuntu 24.04, Python 3.12). TensorRT, CUDA and
+# OpenCV come from JetPack apt packages, not pip; see Dockerfile.jetson.
+# numpy stays <2 because the JetPack/Ubuntu OpenCV is built against numpy 1.x.
+jetson = [
+    "numpy>=1.26.0,<2",
+    "adafruit-blinka",
+    "adafruit-circuitpython-pca9685",
+    "adafruit-circuitpython-ssd1306",
+    "Jetson.GPIO",
+    "smbus2",
+    "pycuda>=2026.1",
+    "flask",
+    "eventlet",
+    "python-socketio",
+]
 # ONNX export for the Jetson TensorRT pilot; install alongside [pc].
 # tf2onnx is not numpy-2 compatible.
 onnx = [
