@@ -19,6 +19,7 @@ Donkeycar is a minimalist and modular self driving library for Python. It is dev
 
 #### Quick Links
 * **Jetson Orin Nano (Docker + TensorRT): [docs/JETSON_DOCKER.md](docs/JETSON_DOCKER.md)**
+* **Jetson Orin Nano (native install, no Docker): [docs/JETSON_NATIVE.md](docs/JETSON_NATIVE.md)**
 * [Donkeycar Updates & Examples](http://donkeycar.com)
 * [Build instructions and Software documentation](http://docs.donkeycar.com)
 * [Discord / Chat](https://discord.gg/PN6kFeA)

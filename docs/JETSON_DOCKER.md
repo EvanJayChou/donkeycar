@@ -1,5 +1,8 @@
 # Donkeycar on Jetson Orin Nano (Docker + TensorRT)
 
+> Prefer to install directly on the Jetson without Docker? See
+> [JETSON_NATIVE.md](JETSON_NATIVE.md).
+
 Two machines are involved:
 
 - **Training machine** (laptop or GPU cluster): trains the model and exports
